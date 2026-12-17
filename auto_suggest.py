@@ -497,18 +497,18 @@ def describe(name):
     return key, stain, plain
 
 
-_NEG_PAREN = re.compile(r"\([^()]*-\s*\)?$")                  # "PD-L1(22C3-)", "PDL1(22C3-"
+_NEG_PAREN = re.compile(r"(?:\([^()]*|\w)-\s*\)?$")                  # "PD-L1(22C3-)", "PDL1(22C3-"
 _NEG_WORD = re.compile(r"(?:^|[\s_(])neg[a-z]{0,6}\.?(?:[\s_]*(?:ctrl|control|con))?\)?$", re.I)
 
 
 def is_negative_control(name):
     """The name says this slide is the negative control of a stain: "ALK,neg", "ALK neg",
-    "PD-L1(22C3-)" (its mate is "ALK" / "PD-L1(22C3+)"). A "-" only counts inside brackets, so
+    "PD-L1(22C3-)", "PD-L1 22C3-" (its mate is "ALK" / "PD-L1(22C3+)"). A "-" only counts at the end, so
     "E-Cad", "Ki-67" or "CK5-6" are not meant."""
     f = split_fields(name)
     if len(f) < 3:
         return False
-    return bool(_NEG_PAREN.search(f[2])) or any(_NEG_WORD.search(x) for x in f[2:])
+    return any(_NEG_PAREN.search(x) or _NEG_WORD.search(x) for x in f[2:])
 
 
 def control_key(name):
