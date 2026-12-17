@@ -498,7 +498,7 @@ def describe(name):
 
 
 _NEG_PAREN = re.compile(r"\([^()]*-\s*\)?$")                  # "PD-L1(22C3-)", "PDL1(22C3-"
-_NEG_WORD = re.compile(r"(?:^|[\s_(])(?:neg|negative)\.?(?:[\s_]*(?:ctrl|control|con))?\)?$", re.I)
+_NEG_WORD = re.compile(r"(?:^|[\s_(])neg[a-z]{0,6}\.?(?:[\s_]*(?:ctrl|control|con))?\)?$", re.I)
 
 
 def is_negative_control(name):
