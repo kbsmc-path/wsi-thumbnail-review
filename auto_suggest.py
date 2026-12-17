@@ -497,8 +497,8 @@ def describe(name):
     return key, stain, plain
 
 
-_NEG_PAREN = re.compile(r"(?:\([^()]*|\w)-\s*\)?$")                  # "PD-L1(22C3-)", "PDL1(22C3-"
-_NEG_WORD = re.compile(r"(?:^|[\s_(])neg[a-z]{0,6}\.?(?:[\s_]*(?:ctrl|control|con))?\)?$", re.I)
+_NEG_PAREN = re.compile(r"(?:[(\[{][^()\[\]{}]*|\w)-\s*[)\]}]?$")                  # "PD-L1(22C3-)", "PDL1(22C3-"
+_NEG_WORD = re.compile(r"(?:^|[\s_(\[{])neg[a-z]{0,6}\.?(?:[\s_]*(?:ctrl|control|con))?[)\]}]?$", re.I)
 
 
 def is_negative_control(name):
