@@ -24,6 +24,12 @@ multi-GB slides appear in about a second, and the thumbnails are cached for inst
 - **Export** — one `.xlsx` (sheets *slides*, *excluded*, *registration*, *renames*, *info*) plus a CSV per sheet
   (UTF-8 with BOM, opens in Excel with Korean intact). *excluded* is rebuilt from `move_log.csv`, so earlier
   sessions count too. No extra packages needed.
+- **Auto suggest** (Ctrl+T) — compares the tissue shapes on the cached thumbnails inside each accession + block and
+  proposes slides to move (empty 0-byte files, negative controls named `neg` / `(…-)`, duplicate H&E sections —
+  pen-marked copies first —, duplicate stains, an H&E unlike the stains)
+  and the rotation / mirroring of each stained slide relative to the reference H&E. Proposals only: a category is
+  *selected* for you to check and move, and rotations can be written into the registration notes with one click.
+  Saved as `auto_suggest.csv` in the source folder. Pillow only.
 - **Korean / English** user interface (switch any time from the toolbar).
 
 ## Install and run
@@ -62,7 +68,8 @@ python wsi_review.py
 On Windows `run.bat` does not need Python on PATH: it looks for `.venv` in this folder, the `py` launcher,
 `python` on PATH, and the usual install folders (python.org per-user / all-users, `C:\Python3x`, Anaconda /
 Miniconda), and uses the first Python 3.8+ that really runs. `set WSI_REVIEW_CHECK=1` before running prints which
-one that is. Keep all files in one folder (`wsi_review.py` needs `i18n.py` and `review_records.py`).
+one that is. Keep all files in one folder (`wsi_review.py` needs `i18n.py` and `review_records.py`;
+`auto_suggest.py` adds the Auto suggest button).
 
 If something is missing, the program says what and how to install it instead of crashing, for example:
 
@@ -107,6 +114,7 @@ python wsi_review.py --check <folder>      # print which TIFF page is used per f
 | P · Shift+P | pin focused slide as reference · release pin |
 | G | group selected slides (block tag, e.g. `A` → `A_1`) |
 | R · Shift+R · Ctrl+R | flag / unflag *needs registration* (selection, else focused) · flag with a note · show flagged pairs only |
+| Ctrl+T | auto suggest: analyse, select a category of move candidates, write rotations as registration notes |
 | Ctrl+E | export the work to `review_export_<time>.xlsx` + CSVs in the source folder |
 | + / − · Ctrl+wheel · size slider · F5 · Ctrl+F · 0 | thumbnail size · rescan · find by name · reset zoom |
 | Wheel / drag / double-click on preview | zoom / pan / reset |
@@ -149,6 +157,10 @@ SVS 파일에 들어 있는 작은 썸네일만 읽어 수백 장의 슬라이�
   단축키는 위 Usage 표를 참고하세요.
 - **정합(registration) 표시**: 추후 정합(회전·뒤집기 등)이 필요한 슬라이드에서 R (메모는 Shift+R). 원본 폴더의
   `review_flags.csv`에 바로 저장되고, 그룹 이름변경·이동·되돌리기를 따라갑니다. Ctrl+R = 표시된 쌍만 보기.
+- **자동 제안 (Ctrl+T)**: 썸네일의 조직 모양을 같은 accession + 블록 안에서 비교해 옮길 후보(0바이트 빈 파일, 이름에 `neg`·`(…-)`가 있는 음성 대조, 중복 H&E(펜 표시가 있는 쪽 우선),
+  중복 염색, 염색과 다른 H&E)와 기준 H&E 대비 회전·반전 각도를 제안합니다. 제안일 뿐이며 파일은 자동으로 옮기지 않습니다:
+  종류별로 [선택]한 뒤 화면에서 확인하고 직접 이동하고, 회전 정보는 버튼 하나로 정합 메모에 입력합니다.
+  결과는 원본 폴더의 `auto_suggest.csv`에 저장됩니다.
 - **내보내기 (Ctrl+E)**: 원본 폴더에 `review_export_<시각>.xlsx`(시트: slides / excluded / registration / renames / info)와
   시트별 CSV를 만듭니다. excluded는 이동 폴더의 `move_log.csv`에서 되돌린 것을 뺀 목록이라 이전 작업도 포함됩니다.
 

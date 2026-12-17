@@ -129,6 +129,10 @@ except ImportError:
              "wsi_review.py 와 같은 폴더에 review_records.py 가 없습니다.",
              "Download the whole repository (GitHub: Code > Download ZIP) and keep all files together.\n"
              "저장소 전체를 받아서(GitHub: Code > Download ZIP) 파일들을 한 폴더에 두세요.")
+try:
+    import auto_suggest as au       # optional: automatic move / rotation suggestions
+except ImportError:
+    au = None
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -601,6 +605,9 @@ class Slide:
         self.tk_small = None   # PhotoImage currently shown in the grid (None = not rendered)
         self.rendered_w = 0
         self.txt_w = 0         # wrap width currently set on the label item
+        self.styled = None     # colour currently set on the box item
+        self.label = None      # (text, colour) currently set on the label item
+        self.shown = True      # canvas items currently in state 'normal' (False = 'hidden')
         self.selected = False
         self.error = None
         # canvas item ids
@@ -778,7 +785,7 @@ class App(tk.Tk):
         self._size_job = None
         self._settle_job = None
         self._partial_layout = False   # True while only the cells near the viewport are placed
-        self._near_prev = []           # the slides placed by the last near-only layout
+        self._txt_on = set()           # slides whose label is in place (only those near the viewport)
         self._folder_job = None
         self._dst_bad = True       # cached 'Move to' check for the button colour
         self._help = None
@@ -1317,6 +1324,7 @@ class App(tk.Tk):
             return
         self.src = self.src_var.get().strip()
         self._reg_load()
+        self._auto_load()
         if not self.src or not os.path.isdir(self.src):
             self.canvas.delete("all")
             self.all_slides = self.slides = []
@@ -1384,32 +1392,37 @@ class App(tk.Tk):
                 return key, rev
         return SORTS[0][1], SORTS[0][2]
 
-    def _apply_view(self, keep_focus=True):
-        """Rebuild self.slides from all_slides using the filter text and the sort order."""
+    def _apply_view(self, keep_focus=True, focus_top=False):
+        """Rebuild self.slides from all_slides using the filter text and the sort order.
+        `focus_top` scrolls the focused slide to the first row, so the rest of its block is on
+        screen (used when a 'only ...' view is switched: the grid around the slide changes)."""
         self._filter_job = None
         focused = self.slides[self.focus_idx] if (keep_focus and self.focus_idx is not None
                                                   and self.focus_idx < len(self.slides)) else None
         needle = self.filter_var.get().strip().lower()
         reg_keep = self._reg_view_filter()      # None = no 'flagged pairs only' filter
+        auto_keep = self._auto_view_filter()    # None = no 'suggestions only' filter
         for sl in self.all_slides:
             sl.visible = ((needle in sl.name.lower()) if needle else True) and (
-                reg_keep is None or reg_keep(sl))
+                reg_keep is None or reg_keep(sl)) and (auto_keep is None or auto_keep(sl))
         key, rev = self._sort_spec()
         self.slides = sorted([sl for sl in self.all_slides if sl.visible], key=key, reverse=rev)
 
+        cmd, wpath = [], self.canvas._w      # only the slides whose visibility changed, in one script
         for sl in self.all_slides:
-            state = "normal" if sl.visible else "hidden"
-            for item in (sl.rect, sl.img, sl.txt, sl.err_txt):
-                if item is not None:
-                    self.canvas.itemconfigure(item, state=state)
+            if sl.shown != sl.visible and sl.rect is not None:
+                sl.shown = sl.visible
+                state = "normal" if sl.visible else "hidden"
+                cmd.append(f"{wpath} itemconfigure {sl.rect} -state {state};"   # labels: _place_labels
+                           f"{wpath} itemconfigure {sl.img} -state {state}")
+        if cmd:
+            self.tk.eval(";".join(cmd))
 
         if focused is not None and focused in self.slides:
             self.focus_idx = self.slides.index(focused)
         else:
             self.focus_idx = 0 if self.slides else None
-        self._layout()
-        if self.focus_idx is not None:
-            self._scroll_to(self.focus_idx)
+        self._layout(show_focus=True, focus_top=focus_top)
         self._update_preview()
         self._update_count()
 
@@ -1504,12 +1517,17 @@ class App(tk.Tk):
                 self.loaded += 1
                 if self.loaded % 10 == 0:
                     self.status.set(t("loading", done=self.loaded, total=len(self.all_slides)))
-            if err and s in self.slides:
-                self._style_cell(s, self.slides.index(s))
-                self._layout_error_text(s)
+            if err and s in self._txt_on and s in self.slides:    # others: when their label is placed
+                i = self.slides.index(s)
+                self._style_cell(s, i)
+                self._layout_error_text(s, i)
             if self.focus_idx is not None and self.slides[self.focus_idx] is s:
                 self._update_preview()
             return True
+        elif kind == "auto_progress":
+            self._auto_on_progress(*item[1:])
+        elif kind == "auto_done":
+            self._auto_on_done(*item[1:])
         elif kind == "moved":
             self._on_move_done(item[1], item[2], item[3])
         elif kind == "renamed":
@@ -1527,12 +1545,14 @@ class App(tk.Tk):
         c = self.canvas
         s.rect = c.create_rectangle(0, 0, 1, 1, fill=CELL_BG, outline=BG, width=3, tags=("cellbox",))
         s.img = c.create_image(0, 0, anchor="n", tags=("cellbox",))
-        s.txt = c.create_text(0, 0, anchor="nw", fill="#ddd", font=("Segoe UI", 9), width=self.thumb_w,
-                              tags=("celltxt",))
+        s.txt = c.create_text(-90000, -90000, anchor="nw", fill="#ddd", font=("Segoe UI", 9),
+                              width=self.thumb_w, tags=("celltxt",))      # parked, see _place_labels
         s.err_txt = None
         s.tk_small = None
         s.rendered_w = 0
         s.txt_w = self.thumb_w
+        s.styled = s.label = None
+        s.shown = True
 
     def _insert_slides(self, slides):
         """Put Slide objects back into the grid (after an undo or a failed move) without rescanning the
@@ -1562,10 +1582,11 @@ class App(tk.Tk):
             threading.Thread(target=self._loader, args=(need, self.src, True), daemon=True).start()
         return added
 
-    def _layout_error_text(self, s):
-        if s not in self.slides:
-            return
-        i = self.slides.index(s)
+    def _layout_error_text(self, s, i=None):
+        if i is None:
+            if s not in self.slides:
+                return
+            i = self.slides.index(s)
         x, y = self._cell_xy(i)
         msg = f"ERROR\n{s.error}"
         if s.err_txt is None:
@@ -1578,53 +1599,73 @@ class App(tk.Tk):
         r, col = divmod(i, self.cols)
         return PAD + col * (self.cell_w + PAD), PAD + r * (self.cell_h + PAD)
 
-    def _layout(self, restyle=True, near_only=False):
-        """Position every item for the current size / column count. Pure coordinate math -> instant.
-        `restyle=False` skips the colours / labels (a pure size change does not alter them).
-        `near_only` is the fast path while the size is being dragged: only the cells around the
-        viewport are placed, the rest is parked outside the scroll region, so the cost does not grow
-        with the folder. Boxes and images are parked with one cheap `move`; a label costs ~25 us
-        whatever is done to it (Tk lays the text out again), so labels are parked once and after
-        that only the few that were on screen are touched. _settle_layout places everything again
-        once the size stops changing."""
-        c = self.canvas
-        wpath = c._w
-        cw, ch, ih = self.cell_w, self.cell_h, self.img_h
-        rows = (len(self.slides) + self.cols - 1) // self.cols
-        c.configure(scrollregion=(0, 0, self.cols * (cw + PAD) + PAD, rows * (ch + PAD) + PAD))
-        if near_only:
-            if self.focus_idx is not None:
-                self._scroll_to(self.focus_idx)
-            lo, hi = self._visible_range(margin_rows=4)
-            cmd = [f"{wpath} move cellbox 0 200000", f"{wpath} coords cellerr -90000 -90000"]
-            if not self._partial_layout:             # first step: every label is still in place
-                cmd.append(f"{wpath} move celltxt 0 200000")
-            else:
-                keep = set(self.slides[lo:hi])
-                cmd += [f"{wpath} coords {s.txt} -90000 -90000" for s in self._near_prev
-                        if s not in keep and s.txt is not None]
-            self._near_prev = self.slides[lo:hi]
-            self._partial_layout = True
-        else:
-            lo, hi = 0, len(self.slides)
-            cmd = []
-        # One Tcl script for the whole grid instead of several tkinter calls per slide. The label's
-        # wrap width is NOT set here: re-wrapping every file name was most of the cost of a size
-        # change, so _render_visible does it for the cells near the viewport only.
+    def _place_boxes(self, lo, hi):
+        """Box + image of cells lo..hi to where the current size / column count wants them. One Tcl
+        script instead of several tkinter calls per slide; these two items are cheap to move."""
+        wpath = self.canvas._w
+        cw, ch = self.cell_w, self.cell_h
+        cmd = []
         for i in range(lo, hi):
             s = self.slides[i]
             x, y = self._cell_xy(i)
             cmd.append(f"{wpath} coords {s.rect} {x} {y} {x + cw} {y + ch};"
-                       f"{wpath} coords {s.img} {x + cw / 2} {y + 4};"
-                       f"{wpath} coords {s.txt} {x + 4} {y + 4 + ih + 2}")
+                       f"{wpath} coords {s.img} {x + cw / 2} {y + 4}")
         if cmd:
             self.tk.eval(";".join(cmd))
+
+    def _place_labels(self, lo, hi, moved=True):
+        """Keep the file-name labels (and 'ERROR' texts) of cells lo..hi in place and park all others
+        off-canvas. Anything done to a canvas text item costs ~0.1 ms (Tk lays the text out again),
+        so with thousands of slides only the labels around the viewport are ever touched: their
+        position, their text and colour (_style_cell) and their wrap width (_render_visible).
+        `moved=False`: the cells did not move (scrolling), only labels not yet in place are set."""
+        wpath = self.canvas._w
+        keep = set(self.slides[lo:hi])
+        cmd = []
+        for s in self._txt_on - keep:
+            if s.txt is not None:
+                cmd.append(f"{wpath} coords {s.txt} -90000 -90000")
+                if s.err_txt is not None:
+                    cmd.append(f"{wpath} coords {s.err_txt} -90000 -90000")
+        fresh = []
+        ih = self.img_h
         for i in range(lo, hi):
             s = self.slides[i]
+            if moved or s not in self._txt_on:
+                x, y = self._cell_xy(i)
+                cmd.append(f"{wpath} coords {s.txt} {x + 4} {y + 4 + ih + 2}")
+                fresh.append((i, s))
+        self._txt_on = keep
+        if cmd:
+            self.tk.eval(";".join(cmd))
+        for i, s in fresh:
+            self._style_cell(s, i)
             if s.error:
-                self._layout_error_text(s)
-        if not near_only:
+                self._layout_error_text(s, i)
+
+    def _layout(self, restyle=True, near_only=False, show_focus=False, focus_top=False):
+        """Position every item for the current size / column count. Pure coordinate math -> instant.
+        `restyle=False` skips the colours / labels (a pure size change does not alter them).
+        `near_only` is the fast path while the size is being dragged: only the cells around the
+        viewport are placed, the rest is parked outside the scroll region with one cheap `move`, so
+        the cost does not grow with the folder. _settle_layout places everything again once the
+        size stops changing. `show_focus` scrolls the focused cell into view first, `focus_top`
+        puts its row at the top of the viewport."""
+        c = self.canvas
+        cw, ch = self.cell_w, self.cell_h
+        rows = (len(self.slides) + self.cols - 1) // self.cols
+        c.configure(scrollregion=(0, 0, self.cols * (cw + PAD) + PAD, rows * (ch + PAD) + PAD))
+        if self.focus_idx is not None and (near_only or show_focus or focus_top):
+            self._scroll_to(self.focus_idx, top=focus_top)
+        near = self._visible_range(margin_rows=4)
+        if near_only:
+            self.tk.eval(f"{c._w} move cellbox 0 200000")
+            self._place_boxes(*near)
+            self._partial_layout = True
+        else:
+            self._place_boxes(0, len(self.slides))
             self._partial_layout = False
+        self._place_labels(*near)
         self._layout_reg_badges()
         if restyle:
             self._style_all()
@@ -1760,6 +1801,8 @@ class App(tk.Tk):
     def _render_visible(self):
         self._render_job = None
         a, b = self._visible_range()
+        if any(self.slides[i] not in self._txt_on for i in range(a, b)):    # scrolled: labels follow
+            self._place_labels(*self._visible_range(margin_rows=4), moved=False)
         # evict images far from the viewport (keeps memory flat even at XXL with 1000 slides)
         ea, eb = self._visible_range(margin_rows=6)
         for i, s in enumerate(self.slides):
@@ -1799,12 +1842,19 @@ class App(tk.Tk):
             color = COLOR_FOCUS
         else:
             color = BG
+        if s.styled != color:
+            s.styled = color
+            self.canvas.itemconfigure(s.rect, outline=color, fill=(color if color != BG else CELL_BG))
+        if s not in self._txt_on:               # its label is parked: set when it is placed
+            return
         label = ("📌 " + s.name) if self.pinned is s else s.name
         if s.error:
             label = "ERROR: " + s.name
-        label = self._reg_label_prefix(s) + label
-        self.canvas.itemconfigure(s.rect, outline=color, fill=(color if color != BG else CELL_BG))
-        self.canvas.itemconfigure(s.txt, text=label, fill="#fff" if color != BG else "#ddd")
+        label = (self._reg_label_prefix(s) + self._auto_label_prefix(s) + label,
+                 "#fff" if color != BG else "#ddd")
+        if s.label != label:
+            s.label = label
+            self.canvas.itemconfigure(s.txt, text=label[0], fill=label[1])
 
     def _style_all(self):
         for i, s in enumerate(self.slides):
@@ -1861,10 +1911,14 @@ class App(tk.Tk):
         self._set_focus(new)
         self._scroll_to(new)
 
-    def _scroll_to(self, idx):
+    def _scroll_to(self, idx, top=False):
+        """Scroll just enough to show cell `idx`; `top` puts its row first in the viewport."""
         rows = (len(self.slides) + self.cols - 1) // self.cols
         total = rows * (self.cell_h + PAD) + PAD
         _, y0 = self._cell_xy(idx)
+        if top:
+            self.canvas.yview_moveto(max(0, y0 - PAD) / total)
+            return
         y1 = y0 + self.cell_h + PAD
         top, bot = self.canvas.yview()
         vis0, vis1 = top * total, bot * total
@@ -1960,6 +2014,7 @@ class App(tk.Tk):
             s = self.slides[self.focus_idx]
             zoom = t("zoom_pct", pct=self.prev_zoom * 100) if self.prev_zoom > 1.001 else ""
             self.prev_title.set(f"[{self.focus_idx + 1}/{len(self.slides)}] {self._reg_title_tag(s)}"
+                                f"{self._auto_title_tag(s)}"
                                 f"{s.name}{zoom}")
             if s.thumb is not None:
                 self._prev_tk = self._draw_on(self.prev_canvas, s.thumb)
@@ -2308,6 +2363,11 @@ class App(tk.Tk):
         self.flags = rr.FlagStore(None)
         self.reg_only = False               # 'flagged pairs only' view filter
         self._undo_inflight = None          # batch of the running undo, for the flags
+        self.auto = {}                      # file name -> auto_suggest.Suggestion
+        self.auto_only = False              # 'suggestions only' view filter
+        self._auto_token = 0                # changes when a run is started / made obsolete
+        self._auto_running = False
+        self._auto_dlg = None
 
     def _build_review_records_ui(self, bar):
         """Registration buttons + Export button in the file-action group, the 'flagged only'
@@ -2321,6 +2381,17 @@ class App(tk.Tk):
         b = ttk.Button(bar, text=t("export_btn"), command=self.export_records)
         b.pack(side=tk.LEFT, padx=(4, 0))
         Tooltip(b, t("tip_export"))
+        b = ttk.Button(bar, text=t("auto_btn"), command=self.open_auto_dialog,
+                       state="normal" if au else "disabled")
+        b.pack(side=tk.LEFT, padx=(4, 0))
+        Tooltip(b, t("tip_auto"))
+        self.auto_only_var = tk.BooleanVar(value=self.auto_only)
+        cb = ttk.Checkbutton(self.view_slot, text=t("auto_only_mi"), variable=self.auto_only_var,
+                             command=lambda: (self._set_auto_only(self.auto_only_var.get()),
+                                              self.focus_set()))
+        cb.pack(side=tk.LEFT, padx=(10, 0))
+        Tooltip(cb, t("tip_auto_only"))
+        self.bind("<Control-t>", lambda e: self._reg_key(e, self.open_auto_dialog))
         self.reg_only_var = tk.BooleanVar(value=self.reg_only)
         cb = ttk.Checkbutton(self.view_slot, text=t("reg_only_mi"), variable=self.reg_only_var,
                              command=lambda: (self._set_reg_only(self.reg_only_var.get()),
@@ -2388,6 +2459,10 @@ class App(tk.Tk):
             self._update_count()
 
     def _reg_on_renamed(self, pairs):          # [(old_path, new_path)] after a group rename
+        for a, b in pairs:                     # suggestions follow the new name (until the next analysis)
+            sug = self.auto.pop(os.path.basename(a), None)
+            if sug is not None:
+                self.auto[os.path.basename(b)] = sug
         self._reg_follow(pairs, lambda st, a, b: st.rename(os.path.basename(a), os.path.basename(b)))
 
     def _reg_on_moved(self, pairs):            # [(original_path, path_in_target)] after a move
@@ -2568,6 +2643,283 @@ class App(tk.Tk):
                 os.startfile(out_dir)           # Windows only
             except (AttributeError, OSError) as e:
                 log.info("cannot open folder %s: %s", out_dir, e)
+
+    # ---------------- automatic suggestions (logic: auto_suggest.py) ----------------
+    # Tissue outlines on the cached thumbnails are compared block by block. The result is only a
+    # proposal: slides are tagged in the grid, the dialog can SELECT a category (the user still
+    # presses Move) and can copy the measured rotations into the registration notes.
+    AUTO_MOVE = ("empty_file", "negative_control", "duplicate_he", "duplicate_stain", "he_differs")
+
+    def _auto_csv(self, folder=None):
+        return os.path.join(folder or self.src, au.CSV_NAME)
+
+    def _auto_load(self):
+        """Suggestions saved by an earlier run in this source folder (called from rescan)."""
+        self._auto_token += 1                   # a run for the previous folder is obsolete now
+        self._auto_running = False
+        self.auto = {}
+        if not au or not self.src or not os.path.isdir(self.src):
+            return
+        path = self._auto_csv()
+        if os.path.exists(path):
+            try:
+                self.auto = {r["file"]: r for r in au.read_csv(path)}
+                log.info("auto suggestions: %d loaded from %s", len(self.auto), path)
+            except (OSError, KeyError, ValueError) as e:
+                log.warning("cannot read %s: %s", path, e)
+        self._auto_refresh_dialog()
+
+    def open_auto_dialog(self):
+        if not au:
+            return
+        if self._auto_dlg is not None and self._auto_dlg.winfo_exists():
+            self._auto_dlg.lift()
+            self._auto_dlg.focus_set()
+            return
+        self._auto_dlg = AutoDialog(self)
+
+    def _auto_refresh_dialog(self):
+        if self._auto_dlg is not None and self._auto_dlg.winfo_exists():
+            self._auto_dlg.refresh()
+
+    def run_auto_analysis(self):
+        if not au or self._auto_running:
+            return
+        if not self.src or not os.path.isdir(self.src) or not self.all_slides:
+            self.status.set(t("export_need_src"))
+            return
+        self._auto_token += 1
+        token, src = self._auto_token, self.src
+        self._auto_running = True
+        log.info("auto analysis started: %s", src)
+        self.status.set(t("auto_running", done=0, total=len(self.all_slides)))
+        self._auto_refresh_dialog()
+
+        def work():
+            t0, last = time.time(), [0.0]
+
+            def progress(done, total):
+                if time.time() - last[0] > 0.5:
+                    last[0] = time.time()
+                    self.q.put(("auto_progress", token, done, total))
+            try:
+                # several processes; tissue outlines are kept next to the thumbnails, so a re-run is quick
+                rows = au.analyse(au.scan_folder(src), progress, lambda: self._auto_token != token,
+                                  cache_dir=os.path.join(src, CACHE_DIR, "auto_sig"))
+                err = None
+            except Exception as e:  # noqa
+                log.exception("auto analysis failed")
+                rows, err = None, str(e)
+            self.q.put(("auto_done", token, src, rows, err, time.time() - t0))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_on_progress(self, token, done, total):
+        if token == self._auto_token and self._auto_running:
+            self.auto_progress = (done, total)
+            self.status.set(t("auto_running", done=done, total=total))
+            self._auto_refresh_dialog()
+
+    def _auto_on_done(self, token, src, rows, err, sec):
+        if token != self._auto_token:
+            return                              # folder changed meanwhile
+        self._auto_running = False
+        if rows is None:
+            self.status.set(t("auto_failed", e=err or "cancelled"))
+            self._auto_refresh_dialog()
+            return
+        self.auto = {r["file"]: r for r in rows}
+        try:
+            au.write_csv(self._auto_csv(src), rows)
+        except OSError as e:
+            log.error("cannot save %s: %s", self._auto_csv(src), e)
+        log.info("auto analysis done in %.0fs: %s", sec, self._auto_counts())
+        self.status.set(t("auto_done", n=sum(1 for r in rows if r["action"] != "ref"), sec=sec))
+        self._apply_view()
+        self._auto_refresh_dialog()
+
+    def _auto_present(self):
+        """Suggestions whose file is still in the source folder, as (slide, suggestion)."""
+        return [(s, self.auto[s.name]) for s in self.all_slides if s.name in self.auto]
+
+    def _auto_counts(self):
+        count = {}
+        for _, r in self._auto_present():
+            count[r["reason"]] = count.get(r["reason"], 0) + 1
+        return count
+
+    def auto_select(self, reason):
+        """Select every slide of one 'move' category; the user checks them and presses Move."""
+        if self.busy:
+            self.status.set(t("busy"))
+            return
+        n = 0
+        for s, r in self._auto_present():
+            if r["reason"] == reason and r["action"] == "move":
+                s.selected = True
+                n += 1
+        log.info("auto: selected %d slide(s) suggested as %s", n, reason)
+        self._set_auto_only(True)               # shows the blocks of the selected slides, complete
+        self.status.set(t("auto_selected", n=n, what=t("auto_r_" + reason)))
+
+    def auto_deselect(self, reason):
+        """Undo auto_select for one category (other selections are kept)."""
+        n = 0
+        for s, r in self._auto_present():
+            if r["reason"] == reason and r["action"] == "move" and s.selected:
+                s.selected = False
+                n += 1
+        if self.auto_only:
+            self._apply_view()                  # the shown blocks follow the selection
+        else:
+            self._style_all()
+        self._update_status_count()
+        self.status.set(t("auto_deselected", n=n, what=t("auto_r_" + reason)))
+
+    def auto_apply_rotation_notes(self):
+        """Copy the measured rotations into the registration flags (slides flagged by hand are kept)."""
+        todo = [(s, r) for s, r in self._auto_present()
+                if r["action"] == "reg" and not self.flags.is_flagged(s.name)]
+        for s, r in todo:
+            self.flags.flag([s.name], note=r["note"])
+        log.info("auto: %d registration note(s) written", len(todo))
+        if todo:
+            self._reg_save(self.flags)
+            self._apply_view()
+        self.status.set(t("auto_reg_done", n=len(todo)))
+        self._auto_refresh_dialog()
+
+    def _set_auto_only(self, on):
+        self.auto_only = bool(on)
+        self.auto_only_var.set(self.auto_only)
+        self._apply_view(focus_top=True)
+        self._update_status_count()
+
+    def _auto_view_filter(self):
+        """None, or a predicate keeping whole blocks (every H&E and stain of an accession + block, so
+        a suggestion is seen next to the slides it was judged against): the blocks that hold a
+        selected slide, or - while nothing is selected - every block with a suggestion."""
+        if not self.auto_only or not self.auto:
+            return None
+        block = lambda name: au.describe(name)[0]
+        blocks = {block(s.name) for s in self.all_slides if s.selected}
+        if not blocks:
+            blocks = {block(name) for name, r in self.auto.items() if r["action"] != "ref"}
+        return lambda s: block(s.name) in blocks
+
+    def _auto_short(self, r):
+        if r["action"] == "reg":
+            a = int(r["angle"] or 0)
+            return ("⇋" if str(r["flip"]) == "1" else "") + (f"↻{abs(a)}°" if a else "")
+        return t("auto_s_" + r["reason"])
+
+    def _auto_label_prefix(self, s):
+        r = self.auto.get(s.name)
+        if r is None or (r["action"] == "reg" and self.flags.is_flagged(s.name)):
+            return ""
+        return f"[{self._auto_short(r)}] "
+
+    def _auto_title_tag(self, s):
+        r = self.auto.get(s.name)
+        if r is None:
+            return ""
+        text = t("auto_r_" + r["reason"])
+        if r.get("score") not in ("", None):
+            text += " " + t("auto_fit", score=float(r["score"]))
+        if r["action"] == "reg":
+            text += " " + self._auto_short(r)
+        if r.get("ref"):
+            text += " ← " + r["ref"]
+        return f"[{t('auto_tag')}: {text}] "
+
+
+class AutoDialog(tk.Toplevel):
+    """Ctrl+T: run the automatic analysis, see how many slides fall into each category, select a
+    category for moving, or copy the measured rotations into the registration notes. Not modal."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(t("auto_dlg_title"))
+        self.transient(app)
+        self.resizable(False, False)
+        ttk.Label(self, text=t("auto_dlg_info"), justify="left", wraplength=560).pack(
+            anchor="w", padx=12, pady=(12, 6))
+        top = ttk.Frame(self)
+        top.pack(fill=tk.X, padx=12)
+        self.run_btn = ttk.Button(top, command=app.run_auto_analysis)
+        self.run_btn.pack(side=tk.LEFT)
+        self.state_lbl = ttk.Label(top, foreground=INFO_TEXT)
+        self.state_lbl.pack(side=tk.LEFT, padx=10)
+        self.body = ttk.Frame(self)
+        self.body.pack(fill=tk.X, padx=12, pady=(10, 4))
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=12, pady=(4, 12))
+        ttk.Button(btns, text=t("auto_dlg_close"), command=self._close).pack(side=tk.RIGHT)
+        self.bind("<Escape>", lambda e: self._close())
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.refresh()
+        self.update_idletasks()             # over the preview pane, so the grid stays visible
+        x = app.winfo_rootx() + app.winfo_width() - max(self.winfo_reqwidth(), 600) - 24
+        self.geometry(f"+{max(0, x)}+{app.winfo_rooty() + 110}")
+
+    def _close(self):
+        self.destroy()
+        self.app.focus_set()
+
+    def refresh(self):
+        app = self.app
+        counts = app._auto_counts()
+        self.run_btn.configure(text=t("auto_rerun" if app.auto else "auto_run"),
+                               state="disabled" if app._auto_running else "normal")
+        if app._auto_running:
+            done, total = getattr(app, "auto_progress", (0, len(app.all_slides)))
+            self.state_lbl.configure(text=t("auto_running", done=done, total=total))
+        else:
+            self.state_lbl.configure(text=t("auto_have", n=len(app.auto)) if app.auto else t("auto_none"))
+        for w in self.body.winfo_children():
+            w.destroy()
+        if not app.auto:
+            return
+        row = 0
+
+        def line(text, n, btn_text=None, cmd=None, tip=None, cmd2=None):
+            nonlocal row
+            ttk.Label(self.body, text=text).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Label(self.body, text=str(n), width=7, anchor="e").grid(row=row, column=1, sticky="e", padx=8)
+            if btn_text:
+                box = ttk.Frame(self.body)
+                box.grid(row=row, column=2, sticky="w")
+                state = "normal" if n else "disabled"
+                ttk.Button(box, text=btn_text, command=cmd, state=state).pack(side=tk.LEFT)
+                if cmd2:
+                    ttk.Button(box, text=t("auto_deselect"), command=cmd2, state=state).pack(
+                        side=tk.LEFT, padx=(4, 0))
+            if tip:
+                ttk.Label(self.body, text=tip, foreground="#606060", wraplength=560, justify="left").grid(
+                    row=row + 1, column=0, columnspan=3, sticky="w", pady=(0, 6))
+            row += 2
+
+        ttk.Label(self.body, text=t("auto_h_move"), font=(UI_FONT, 9, "bold")).grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        row += 1
+        for reason in app.AUTO_MOVE:
+            line(t("auto_r_" + reason), counts.get(reason, 0), t("auto_select"),
+                 lambda r=reason: app.auto_select(r), t("auto_tip_" + reason),
+                 lambda r=reason: app.auto_deselect(r))
+        ttk.Label(self.body, text=t("auto_h_reg"), font=(UI_FONT, 9, "bold")).grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        row += 1
+        pending = sum(1 for s, r in app._auto_present()
+                      if r["action"] == "reg" and not app.flags.is_flagged(s.name))
+        line(t("auto_r_rotated"), counts.get("rotated", 0), t("auto_apply_reg", n=pending),
+             app.auto_apply_rotation_notes if pending else None, t("auto_tip_rotated"))
+        ttk.Label(self.body, text=t("auto_h_check"), font=(UI_FONT, 9, "bold")).grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        row += 1
+        n_check = sum(counts.get(k, 0) for k in ("unlike_he", "orientation_unsure", "no_tissue", "no_thumbnail", "analysis_error"))
+        line(t("auto_r_check"), n_check, None, None, t("auto_tip_check"))
+        line(t("auto_r_second_set"), counts.get("second_set", 0), None, None, t("auto_tip_second_set"))
 
 
 class GroupDialog(tk.Toplevel):
@@ -2772,4 +3124,8 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()    # first: in the exe, a worker process must not start the app again
+    if au:
+        au.FROZEN_POOL_OK = True
     main()
